@@ -1,0 +1,247 @@
+
+services:
+
+  sqlserver:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_SA_PASSWORD: "${SA_PASSWORD}"
+    ports:
+      - "${SQL_PORT:-1433}:1433"
+    volumes:
+      - sqlserver-data:/var/opt/mssql
+    healthcheck:
+      test:
+        - CMD
+        - /opt/mssql-tools18/bin/sqlcmd
+        - -S
+        - localhost
+        - -U
+        - sa
+        - -P
+        - "${SA_PASSWORD}"
+        - -C
+        - -Q
+        - "SELECT 1"
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 30s
+
+  db-init:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    depends_on:
+      sqlserver:
+        condition: service_healthy
+    environment:
+      SA_PASSWORD: "${SA_PASSWORD}"
+    volumes:
+      - ./Database:/scripts:ro
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -euo pipefail
+
+        echo "Checking Inventory database..."
+
+        # 1. Wait until Inventory is ONLINE, if it already exists.
+        /opt/mssql-tools18/bin/sqlcmd \
+          -S sqlserver,1433 \
+          -U sa \
+          -P "$$SA_PASSWORD" \
+          -C -b \
+          -Q "SET NOCOUNT ON;
+              DECLARE @attempt INT = 0;
+
+              WHILE DB_ID(N'Inventory') IS NOT NULL
+                AND DATABASEPROPERTYEX(N'Inventory', 'Status') <> N'ONLINE'
+                AND @attempt < 60
+              BEGIN
+                WAITFOR DELAY '00:00:02';
+                SET @attempt += 1;
+              END;
+
+              IF DB_ID(N'Inventory') IS NOT NULL
+                AND DATABASEPROPERTYEX(N'Inventory', 'Status') <> N'ONLINE'
+                THROW 50000, 'Inventory database is not ONLINE.', 1;"
+
+        # 2. Check initialization status.
+        STATUS=$(/opt/mssql-tools18/bin/sqlcmd \
+          -S sqlserver,1433 \
+          -U sa \
+          -P "$$SA_PASSWORD" \
+          -C -b -h -1 -W \
+          -Q "SET NOCOUNT ON;
+
+              IF DB_ID(N'Inventory') IS NULL
+                SELECT 'EMPTY';
+              ELSE
+              BEGIN
+                DECLARE @tableCount INT;
+                DECLARE @initialized BIT = 0;
+
+                SELECT @tableCount = COUNT(*)
+                FROM Inventory.sys.tables t
+                INNER JOIN Inventory.sys.schemas s
+                  ON t.schema_id = s.schema_id
+                WHERE s.name = N'dbo'
+                  AND t.name IN (
+                    N'Categories',
+                    N'Products',
+                    N'Movements',
+                    N'OpenIddictApplications',
+                    N'OpenIddictAuthorizations',
+                    N'OpenIddictScopes',
+                    N'OpenIddictTokens'
+                  );
+
+                IF EXISTS (
+                  SELECT 1
+                  FROM Inventory.sys.tables t
+                  INNER JOIN Inventory.sys.schemas s
+                    ON t.schema_id = s.schema_id
+                  WHERE s.name = N'dbo'
+                    AND t.name = N'DatabaseInitialization'
+                )
+                BEGIN
+                  IF EXISTS (
+                    SELECT 1
+                    FROM Inventory.dbo.DatabaseInitialization
+                    WHERE Id = 1
+                  )
+                    SET @initialized = 1;
+                END;
+
+                IF @initialized = 1
+                  SELECT 'DONE';
+                ELSE IF @tableCount = 0
+                  SELECT 'EMPTY';
+                ELSE IF @tableCount = 7
+                  SELECT 'ADOPT';
+                ELSE
+                  SELECT 'PARTIAL';
+              END;")
+
+        STATUS="$(printf '%s' "$$STATUS" | tr -d '[:space:]')"
+
+        # 3. Execute the appropriate initialization action.
+        if [ "$$STATUS" = "DONE" ]; then
+
+          echo "Inventory already initialized. Skipping init.sql."
+
+        elif [ "$$STATUS" = "EMPTY" ]; then
+
+          echo "Creating Inventory database and tables..."
+
+          /opt/mssql-tools18/bin/sqlcmd \
+            -S sqlserver,1433 \
+            -U sa \
+            -P "$$SA_PASSWORD" \
+            -C -b \
+            -i /scripts/init.sql
+
+          echo "Validating and recording initialization..."
+
+          /opt/mssql-tools18/bin/sqlcmd \
+            -S sqlserver,1433 \
+            -U sa \
+            -P "$$SA_PASSWORD" \
+            -C -b \
+            -Q "USE [Inventory];
+
+                IF (SELECT COUNT(*)
+                    FROM sys.tables
+                    WHERE schema_id = SCHEMA_ID(N'dbo')
+                    AND name IN (
+                      N'Categories',
+                      N'Products',
+                      N'Movements',
+                      N'OpenIddictApplications',
+                      N'OpenIddictAuthorizations',
+                      N'OpenIddictScopes',
+                      N'OpenIddictTokens'
+                    )) <> 7
+                  THROW 50001, 'Inventory schema validation failed.', 1;
+
+                IF OBJECT_ID(N'dbo.DatabaseInitialization', N'U') IS NULL
+                BEGIN
+                  CREATE TABLE dbo.DatabaseInitialization
+                  (
+                    Id tinyint NOT NULL PRIMARY KEY,
+                    ScriptVersion nvarchar(20) NOT NULL,
+                    InitializedAt datetime2(0) NOT NULL
+                      DEFAULT SYSUTCDATETIME(),
+                    CONSTRAINT CK_DatabaseInitialization_Id
+                      CHECK (Id = 1)
+                  );
+                END;
+
+                IF NOT EXISTS (
+                  SELECT 1 FROM dbo.DatabaseInitialization WHERE Id = 1
+                )
+                BEGIN
+                  INSERT INTO dbo.DatabaseInitialization
+                    (Id, ScriptVersion)
+                  VALUES (1, N'1.0');
+                END;"
+
+        elif [ "$$STATUS" = "ADOPT" ]; then
+
+          echo "Existing schema detected. Recording initialization without recreating tables."
+
+          /opt/mssql-tools18/bin/sqlcmd \
+            -S sqlserver,1433 \
+            -U sa \
+            -P "$$SA_PASSWORD" \
+            -C -b \
+            -Q "USE [Inventory];
+
+                IF OBJECT_ID(N'dbo.DatabaseInitialization', N'U') IS NULL
+                BEGIN
+                  CREATE TABLE dbo.DatabaseInitialization
+                  (
+                    Id tinyint NOT NULL PRIMARY KEY,
+                    ScriptVersion nvarchar(20) NOT NULL,
+                    InitializedAt datetime2(0) NOT NULL
+                      DEFAULT SYSUTCDATETIME(),
+                    CONSTRAINT CK_DatabaseInitialization_Id
+                      CHECK (Id = 1)
+                  );
+                END;
+
+                IF NOT EXISTS (
+                  SELECT 1 FROM dbo.DatabaseInitialization WHERE Id = 1
+                )
+                BEGIN
+                  INSERT INTO dbo.DatabaseInitialization
+                    (Id, ScriptVersion)
+                  VALUES (1, N'1.0');
+                END;"
+
+        else
+
+          echo "ERROR: Inventory contains a partial schema."
+          echo "Manual inspection is required."
+          exit 1
+
+        fi
+
+        echo "Database initialization check completed."
+
+  inventory-api:
+    build:
+      context: .
+      dockerfile: Inventory.Api/Dockerfile
+    ports:
+      - "${API_PORT:-8080}:8080"
+    environment:
+      ASPNETCORE_ENVIRONMENT: Development
+      ASPNETCORE_HTTP_PORTS: 8080
+      Docker__DisableHttpsRedirection: "true"
+      ConnectionStrings__DefaultConnection: "Server=sqlserver,1433;Database=Inventory;User Id=sa;Password=${SA_PASSWORD};TrustServerCertificate=True;"
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+
+volumes:
+  sqlserver-data:

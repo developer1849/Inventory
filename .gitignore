@@ -1,0 +1,42 @@
+
+# Compilación de .NET
+**/bin/
+**/obj/
+
+# Visual Studio
+.vs/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# Visual Studio Code
+.vscode/
+
+# Variables de entorno (no subir secretos)
+.env
+.env.*
+
+# Permitir plantilla de variables de entorno
+!.env.example
+
+# Archivos de configuración local
+appsettings.Development.json
+appsettings.Local.json
+
+# Pruebas
+TestResults/
+**/TestResults/
+
+# Logs
+*.log
+
+# Sistema operativo
+.DS_Store
+Thumbs.db
+
+# Git
+.git/
+
+# Docker
+**/docker-compose.override.yml
